@@ -1889,7 +1889,6 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-            expired_while_waiting: list[ReqId] = []
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
@@ -1903,10 +1902,9 @@ class MooncakeConnectorWorker:
                         )
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Expired while waiting for the P side to be ready. The
-                    # blocks may already be reused, so fail this request on
-                    # the D side instead of transferring stale KV.
-                    expired_while_waiting.append(d_req_id)
+                    # Otherwise (expired, very unlikely), just forget it. The
+                    # request is omitted from both ok_reqs and err_reqs so the
+                    # decode side settles it through its own expiry channel.
                     logger.warning(
                         "Request %s expired before sending on P side.", d_req_id
                     )
@@ -1923,9 +1921,6 @@ class MooncakeConnectorWorker:
                 local_regions,
                 remote_regions,
             )
-            if expired_while_waiting:
-                err_reqs = [*err_reqs, *expired_while_waiting]
-                err_msg = err_msg or "KV expired on P side while waiting."
             err_req_set = set(err_reqs)
             ok_ready_reqs = [
                 (d_req_id, send_meta)
