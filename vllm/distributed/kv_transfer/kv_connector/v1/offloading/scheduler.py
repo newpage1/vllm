@@ -311,6 +311,15 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        # Sync loads run on the critical path of the step, so they cannot be
+        # served after the connector degrades: HBM fallback forces them off.
+        sync_budget = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        if spec.hbm_on_failure and sync_budget:
+            logger.warning(
+                "KV offload HBM fallback disables sync load (requested=%d)",
+                sync_budget,
+            )
+            sync_budget = 0
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -322,9 +331,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=vllm_config.parallel_config.decode_context_parallel_size,
             # Per-step KV bytes (per worker) loaded within the step (0 disables).
-            sync_load_budget_bytes=int(
-                spec.extra_config.get("sync_load_budget_bytes", 0)
-            ),
+            sync_load_budget_bytes=sync_budget,
             kv_bytes_per_token=sum(
                 _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[g.group_id])
                 // g.tokens_per_block
@@ -604,6 +611,10 @@ class OffloadingConnectorScheduler:
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        self._hbm_on_failure = spec.hbm_on_failure
+        # Latched when a store/load job completes with failure while
+        # hbm_on_failure: new stores and external lookups stop until restart.
+        self._degraded = False
         self.manager: OffloadingManager = spec.get_manager()
         self._connector_stats = OffloadingConnectorStats()
         # The static config facts ride on the first stats payload of this
@@ -1351,7 +1362,13 @@ class OffloadingConnectorScheduler:
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
-        if request.skip_reading_external_kv or req_status.load_failed:
+        if (
+            self._degraded
+            or request.skip_reading_external_kv
+            or req_status.load_failed
+        ):
+            # Degraded: treat as no external hit so the request computes
+            # KV locally (HBM-only) and never touches the offloaded store.
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
@@ -2266,11 +2283,28 @@ class OffloadingConnectorScheduler:
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
-        partial_store_jobs = self._build_partial_tail_store_jobs(scheduler_output)
-        normal_store_jobs = self._build_store_jobs(scheduler_output)
+        store_jobs: dict[int, TransferJob] = {}
+        if not self._degraded:
+            store_jobs.update(self._build_partial_tail_store_jobs(scheduler_output))
+            store_jobs.update(self._build_store_jobs(scheduler_output))
+        else:
+            # Degraded: count the requests whose KV stays in HBM instead of
+            # being offloaded, so the drain is observable per step.
+            num_skipped = sum(
+                1
+                for req_id in chain(
+                    scheduler_output.num_scheduled_tokens,
+                    scheduler_output.finished_req_ids or (),
+                )
+                if req_id in self._req_status
+            )
+            if num_skipped:
+                self._connector_stats.increase_counter(
+                    _ConnectorMetricName.SKIPPED_STORES, num_skipped
+                )
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
-            store_jobs=partial_store_jobs | normal_store_jobs,
+            store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
         )
 
@@ -2385,6 +2419,21 @@ class OffloadingConnectorScheduler:
             job_status = self._jobs[job_id]
             if job_id in meta.failed_jobs:
                 job_status.failed = True
+                if self._hbm_on_failure:
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.DEGRADED_TRANSFERS
+                    )
+                if self._hbm_on_failure and not self._degraded:
+                    # Latch HBM-only mode: KV blocks stay in (and are
+                    # recomputed into) HBM; no fatal error is raised.
+                    self._degraded = True
+                    logger.warning(
+                        "KV offload connector degraded to HBM-only after "
+                        "failed job=%d direction=%s; new requests will skip "
+                        "the offloaded store",
+                        job_id,
+                        "store" if job_status.is_store else "load",
+                    )
             job_status.pending_count -= count
             if job_status.pending_count > 0:
                 continue

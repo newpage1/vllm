@@ -86,6 +86,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.waiting_jobs: set[int] = set()
         # When set, loads submitted from now on complete as failed.
         self.fail_loads = False
+        # When set, submissions report no I/O was started (returns False),
+        # as the real worker does when its DMA engine is unavailable.
+        self.reject_stores = False
+        self.reject_loads = False
         self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
@@ -98,6 +102,8 @@ class MockOffloadingWorker(OffloadingWorker):
     def submit_store(
         self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
+        if self.reject_stores:
+            return False
         self.transfer_specs[job_id] = (src_spec, dst_spec)
         self.waiting_jobs.add(job_id)
         return True
@@ -109,6 +115,8 @@ class MockOffloadingWorker(OffloadingWorker):
         dst_spec: LoadStoreSpec,
         expedited: bool = False,
     ) -> bool:
+        if self.reject_loads:
+            return False
         self.transfer_specs[job_id] = (src_spec, dst_spec)
         self.waiting_jobs.add(job_id)
         if self.fail_loads:

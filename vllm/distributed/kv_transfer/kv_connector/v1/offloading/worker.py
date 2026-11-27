@@ -61,6 +61,9 @@ class OffloadingConnectorWorker:
         # job_id -> req_id for in-flight loads (None for sync loads).
         self._load_jobs: dict[int, ReqId | None] = {}
         self._failed_recving: set[ReqId] = set()
+        # Requests whose load submission was rejected (HBM fallback) and
+        # still need a negative completion surfaced via get_finished().
+        self._rejected_recving: set[ReqId] = set()
         self._unsubmitted_store_jobs: list[
             tuple[int, GPULoadStoreSpec, LoadStoreSpec]
         ] = []
@@ -217,6 +220,24 @@ class OffloadingConnectorWorker:
 
         self._init_worker(canonical_kv_caches)
 
+    def _submit_store(
+        self, job_id: int, src: GPULoadStoreSpec, dst: LoadStoreSpec
+    ) -> None:
+        """Submit a store job; False from the worker means no I/O started.
+
+        With HBM fallback the job gets a negative completion instead of
+        raising, so the scheduler can trip its degradation latch.
+        """
+        assert self.worker is not None
+        if self.worker.submit_store(job_id, src, dst):
+            return
+        if not self.spec.hbm_on_failure:
+            raise RuntimeError(
+                f"KV offload store submission rejected for job {job_id}"
+            )
+        logger.warning("KV offload store job %d rejected, marking it failed", job_id)
+        self._connector_worker_meta.mark_completed(job_id, success=False)
+
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
 
@@ -237,8 +258,7 @@ class OffloadingConnectorWorker:
         # Submit deferred stores from previous step (and jobs_to_flush above).
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
-            success = self.worker.submit_store(job_id, src_spec, dst_spec)
-            assert success
+            self._submit_store(job_id, src_spec, dst_spec)
         self._unsubmitted_store_jobs.clear()
 
         if kv_connector_metadata.jobs_to_flush:
@@ -247,8 +267,7 @@ class OffloadingConnectorWorker:
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            success = self.worker.submit_store(job_id, src_spec, dst_spec)
-            assert success
+            self._submit_store(job_id, src_spec, dst_spec)
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
@@ -266,7 +285,21 @@ class OffloadingConnectorWorker:
                 success = self.worker.submit_load(
                     job_id, entry.src_spec, entry.dst_spec
                 )
-            assert success
+            if not success:
+                if entry.sync or not self.spec.hbm_on_failure:
+                    raise RuntimeError(
+                        f"KV offload load submission rejected for job {job_id}"
+                    )
+                # HBM fallback: surface the request as failed-recving so the
+                # scheduler re-runs it on locally computed KV.
+                logger.warning(
+                    "KV offload load job %d rejected for request %s",
+                    job_id,
+                    entry.req_id,
+                )
+                self._load_jobs.pop(job_id)
+                self._connector_worker_meta.mark_completed(job_id, success=False)
+                self._rejected_recving.add(entry.req_id)
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -295,7 +328,10 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
-        finished_recving: set[str] = set()
+        # Rejected (never-started) loads become failed recving for their
+        # requests, exactly like loads that completed with failure.
+        finished_recving, self._rejected_recving = self._rejected_recving, set()
+        self._failed_recving.update(finished_recving)
         for transfer_result in self.worker.get_finished():
             job_id = transfer_result.job_id
             is_load = job_id in self._load_jobs
@@ -347,6 +383,7 @@ class OffloadingConnectorWorker:
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
         self._failed_recving.clear()
+        self._rejected_recving.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
         if self.worker is not None:
             self.worker.shutdown()

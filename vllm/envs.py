@@ -274,6 +274,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
+    VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE: bool = True
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
@@ -1965,6 +1966,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Timeout (in seconds) for MooncakeConnector in PD disaggregated setup.
     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": lambda: int(
         os.getenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "480")
+    ),
+    # Degrade KV connectors to HBM-only instead of raising a fatal error
+    # when offloading transfers fail. When False, restore the legacy
+    # fail-fast semantics for the OffloadingConnector.
+    "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE": lambda: bool(
+        int(os.getenv("VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE", "1"))
     ),
     # If set, it means we pre-downloaded cubin files and flashinfer will
     # read the cubin files directly.

@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NewType, TypeVar
 import numpy as np
 import torch
 
+from vllm import envs
+
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
         OffloadingConnectorStats,
@@ -667,8 +669,10 @@ class TransferResult:
 
 class OffloadingWorker(ABC):
     """Runs in the worker process. Performs async KV transfers for ONE
-    offloaded medium (e.g. CPU). Direction is explicit via submit_store /
-    submit_load, so there is no (src_medium, dst_medium) routing."""
+    offloaded medium (e.g. CPU). For HBM fallback, False from either submit
+    method means no I/O was started and no later completion will be emitted.
+    wait() must ignore these absent jobs. Partially enqueued transfers return
+    True and report exactly one result after the device has quiesced."""
 
     @abstractmethod
     def submit_store(
@@ -725,6 +729,17 @@ class OffloadingSpec(ABC):
     def __init__(self, config: OffloadingConfig):
         self.config = config
         self.extra_config = config.extra_config
+        # "preserve" keeps the legacy fatal semantics on transfer failure;
+        # "hbm_only" degrades the connector to HBM-only instead. The default
+        # follows VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE (on by default); an
+        # explicit store_failure_policy always wins.
+        policy = self.extra_config.get(
+            "store_failure_policy",
+            "hbm_only" if envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE else "preserve",
+        )
+        if policy not in ("preserve", "hbm_only"):
+            raise ValueError("store_failure_policy must be preserve or hbm_only")
+        self.hbm_on_failure: bool = policy == "hbm_only"
         self.replicated_layout: bool = False
         self.kv_events_config = OffloadingKVEventsConfig(
             enable_kv_cache_events=config.enable_kv_cache_events,

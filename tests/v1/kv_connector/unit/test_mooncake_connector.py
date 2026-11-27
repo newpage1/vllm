@@ -1895,6 +1895,97 @@ async def test_worker_get_finished_timeout(monkeypatch):
         assert "tx-active" in prefill_worker.reqs_need_send
 
 
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_late_pull_of_expired_transfer_is_refused(monkeypatch):
+    """A pull whose KV expired while waiting must be refused, not served.
+
+    The request's blocks may already be reused by then, so transferring
+    them would give the decode side stale KV. Instead the producer answers
+    with err_reqs for the request and never touches the transfer engine.
+    """
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
+    vllm_config = _make_worker_vllm_config("kv_producer")
+
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        prefill_connector = MooncakeConnector(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            _make_test_kv_cache_config(),
+        )
+        prefill_worker = prefill_connector.connector_worker
+
+        block_len = 4096
+        prefill_worker.kv_caches_base_addr = [0x1000]
+        prefill_worker.block_len_per_layer = [block_len]
+        prefill_worker.kv_block_len_per_layer = [block_len]
+        prefill_worker.registered_layer_names = ["model.layers.0.self_attn"]
+        prefill_worker.registered_layer_indices = [0]
+
+        class InlineSenderLoop:
+            async def run_in_executor(self, executor, func, *args):
+                return func(*args)
+
+        origin_sender_loop = prefill_worker.sender_loop
+        prefill_worker.sender_loop = InlineSenderLoop()
+
+        transfer_id = "xfer-expired-while-waiting"
+        send_meta = SendBlockMeta(
+            p_req_id="p-req-expired-wait",
+            transfer_id=transfer_id,
+            local_block_ids=[[10]],
+            ready=asyncio.Event(),
+        )
+        # The decode side pulls before the producer is ready to send.
+        prefill_worker.reqs_need_send[transfer_id] = send_meta
+
+        xfer_meta = _xfer_meta(
+            [
+                _region(
+                    0x2000,
+                    block_len=block_len,
+                    row_offset=-1,
+                    layer_name="model.layers.0.self_attn",
+                    layer_index=0,
+                )
+            ],
+            {"d-req-late": (transfer_id, [[20]])},
+        )
+        mock_socket = AsyncMock(spec=zmq.asyncio.Socket)
+        mock_socket.send_multipart = AsyncMock()
+        identity = b"consumer-late-pull"
+
+        with patch.object(
+            prefill_worker, "_send_blocks", return_value=0
+        ) as mock_send_blocks:
+            task = asyncio.create_task(
+                prefill_worker.send_kv_to_decode(identity, mock_socket, xfer_meta)
+            )
+            # The worker is now waiting on send_meta.ready.
+            await asyncio.sleep(0)
+
+            # While the pull waits, the request hits its delayed-free
+            # timeout and the KV blocks are force-freed.
+            del prefill_worker.reqs_need_send[transfer_id]
+            send_meta.ready.set()
+
+            await task
+
+        # No bytes were ever transferred for the expired request.
+        mock_send_blocks.assert_not_called()
+
+        sent_identity, sent_payload = mock_socket.send_multipart.call_args[0][0]
+        assert sent_identity == identity
+        response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
+        assert response.status == MooncakeXferResponseStatus.FINISH
+        assert response.ok_reqs is None
+        assert response.err_reqs == ["d-req-late"]
+        assert response.err_msg == "KV expired on P side while waiting."
+
+        prefill_worker.sender_loop = origin_sender_loop
+        prefill_worker.shutdown()
+
+
 class _BootstrapClientStub:
     """httpx.AsyncClient stand-in for the prefill bootstrap server."""
 
