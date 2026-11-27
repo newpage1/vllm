@@ -147,7 +147,7 @@ def test_async_load_rejection_surfaces_as_failed_recving():
     assert meta.completed_jobs == {7: 1}
     assert meta.failed_jobs == {7}
 
-    finished_recving, _ = worker.get_finished(set())
+    _, finished_recving = worker.get_finished(set())
     assert "req" in finished_recving
     assert worker.take_failed_recving() == {"req"}
 
@@ -197,7 +197,7 @@ def test_failed_store_latches_degraded_and_new_requests_stay_in_hbm(
     assert handler.transfer_specs == {}
 
     reduced = _reduce_kv_connector_stats(runner)
-    assert reduced[f"{_ConnectorMetricName.DEGRADED_TRANSFERS}_count"] == 1
+    assert reduced[_ConnectorMetricName.DEGRADED_TRANSFERS] == 1
 
     # (b) A new request must not touch the offloaded store: the rejection
     # latch is cleared, so the skip can only come from the degraded state.
@@ -213,7 +213,7 @@ def test_failed_store_latches_degraded_and_new_requests_stay_in_hbm(
     assert handler.transfer_specs == {}
 
     reduced = _reduce_kv_connector_stats(runner)
-    assert reduced[f"{_ConnectorMetricName.SKIPPED_STORES}_count"] >= 1
+    assert reduced[_ConnectorMetricName.SKIPPED_STORES] >= 1
 
 
 def test_hbm_mode_without_failures_stores_normally(request_runner):
@@ -242,5 +242,5 @@ def test_hbm_mode_without_failures_stores_normally(request_runner):
     assert runner.manager.lookup.call_count >= 1
 
     reduced = _reduce_kv_connector_stats(runner)
-    assert reduced[f"{_ConnectorMetricName.DEGRADED_TRANSFERS}_count"] == 0
-    assert reduced[f"{_ConnectorMetricName.SKIPPED_STORES}_count"] == 0
+    assert reduced.get(_ConnectorMetricName.DEGRADED_TRANSFERS, 0) == 0
+    assert reduced.get(_ConnectorMetricName.SKIPPED_STORES, 0) == 0

@@ -314,7 +314,7 @@ class SchedulerOffloadConfig(NamedTuple):
         # Sync loads run on the critical path of the step, so they cannot be
         # served after the connector degrades: HBM fallback forces them off.
         sync_budget = int(spec.extra_config.get("sync_load_budget_bytes", 0))
-        if spec.hbm_on_failure and sync_budget:
+        if getattr(spec, "hbm_on_failure", False) and sync_budget:
             logger.warning(
                 "KV offload HBM fallback disables sync load (requested=%d)",
                 sync_budget,
@@ -611,7 +611,7 @@ class OffloadingConnectorScheduler:
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
-        self._hbm_on_failure = spec.hbm_on_failure
+        self._hbm_on_failure = getattr(spec, "hbm_on_failure", False)
         # Latched when a store/load job completes with failure while
         # hbm_on_failure: new stores and external lookups stop until restart.
         self._degraded = False

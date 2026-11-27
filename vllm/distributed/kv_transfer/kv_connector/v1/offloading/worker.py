@@ -231,7 +231,7 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         if self.worker.submit_store(job_id, src, dst):
             return
-        if not self.spec.hbm_on_failure:
+        if not getattr(self.spec, "hbm_on_failure", False):
             raise RuntimeError(
                 f"KV offload store submission rejected for job {job_id}"
             )
@@ -286,7 +286,7 @@ class OffloadingConnectorWorker:
                     job_id, entry.src_spec, entry.dst_spec
                 )
             if not success:
-                if entry.sync or not self.spec.hbm_on_failure:
+                if entry.sync or not getattr(self.spec, "hbm_on_failure", False):
                     raise RuntimeError(
                         f"KV offload load submission rejected for job {job_id}"
                     )
