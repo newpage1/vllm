@@ -152,6 +152,21 @@ the previous behavior. Explicit configuration takes precedence over
 `VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE`; otherwise `0` or `false` selects `preserve`,
 and `1`, `true`, or an unset/blank value selects `hbm_only`.
 
+### Unresolved Store Failure Reporting
+
+The initial implementation for [RFC #71354](https://github.com/vllm-project/vllm/issues/71354)
+separates failed stores that still own their buffers from completed jobs.
+Backends may report those job IDs through `get_pending_store_failures()`;
+the connector forwards them in worker metadata without a completion count.
+The FS worker reports failed, still-pending stores and later emits its normal
+failed completion only after all I/O ends. Pending load failures are excluded.
+
+This reporting interface does not yet enable continued serving with bounded
+quarantine. Admission budgets, scheduler pin retention and capacity metrics
+remain follow-up work. Wait errors still propagate, and no timeout authorizes
+buffer reuse or backend resource teardown. Existing backends that do not
+implement the optional reporting method keep their current behavior.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |

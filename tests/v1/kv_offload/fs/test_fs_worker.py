@@ -9,6 +9,15 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from tests.v1.kv_connector.unit.offloading_connector.test_worker import (
+    BareExternalOffloadingSpec,
+    _offloading_config,
+)
+from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
@@ -27,6 +36,13 @@ class _DoneCompletion:
 
     def result(self, timeout=None) -> None:
         return None
+
+
+class _TimedOutCompletion(Future[None]):
+    def result(self, timeout=None):
+        if not self.done():
+            raise TimeoutError("transfer still owns its buffers")
+        return super().result(timeout)
 
 
 class RecordingFSWorker(FSOffloadingWorker):
@@ -132,7 +148,7 @@ def test_offset_spanning_two_files(monkeypatch):
     assert ops1[1].file_offset == 1 * block_size
 
 
-def _submit_store_with_completions(monkeypatch, completions):
+def _submit_transfer_with_completions(monkeypatch, completions, *, is_store=True):
     import torch
 
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
@@ -153,7 +169,11 @@ def _submit_store_with_completions(monkeypatch, completions):
 
     worker = CompletionFSWorker(blocks_per_file=1)
     device_ptrs = _make_device_ptrs(2, 1, 64, (0,))
-    assert worker.submit_store(7, device_ptrs, FSLoadStoreSpec(_keys(2)))
+    spec = FSLoadStoreSpec(_keys(2))
+    if is_store:
+        assert worker.submit_store(7, device_ptrs, spec)
+    else:
+        assert worker.submit_load(7, spec, device_ptrs)
     return worker
 
 
@@ -170,7 +190,7 @@ def test_failed_wait_drains_remaining_io_before_releasing_source(monkeypatch, sh
     failed: Future[None] = Future()
     failed.set_exception(OSError("offload store ran out of space"))
     pending = PendingIO()
-    worker = _submit_store_with_completions(monkeypatch, [failed, pending])
+    worker = _submit_transfer_with_completions(monkeypatch, [failed, pending])
     with ThreadPoolExecutor(max_workers=1) as executor:
         operation = worker.shutdown if shutdown else lambda: worker.wait({7})
         wait_result = executor.submit(operation)
@@ -206,7 +226,7 @@ def test_wait_remembers_failure_after_completion_consumes_error(monkeypatch):
             if error is not None:
                 raise error
 
-    worker = _submit_store_with_completions(monkeypatch, [ConsumedErrorIO()])
+    worker = _submit_transfer_with_completions(monkeypatch, [ConsumedErrorIO()])
     worker.wait({7})
     results = worker.get_finished()
     assert [(result.job_id, result.success) for result in results] == [(7, False)]
@@ -230,7 +250,7 @@ def test_wait_does_not_swallow_error_without_io_completion(monkeypatch, shutdown
                 raise RuntimeError("cannot prove I/O completed")
 
     completion = UnsettledIO()
-    worker = _submit_store_with_completions(monkeypatch, [completion])
+    worker = _submit_transfer_with_completions(monkeypatch, [completion])
     with pytest.raises(RuntimeError, match="cannot prove I/O completed"):
         if shutdown:
             worker.shutdown()
@@ -244,3 +264,62 @@ def test_wait_does_not_swallow_error_without_io_completion(monkeypatch, shutdown
     assert [(result.job_id, result.success) for result in results] == [(7, False)]
     worker.shutdown()
     assert worker.closed_resources == ["dispatch", "backend"]
+
+
+@pytest.mark.parametrize("is_store", [True, False], ids=["store", "load"])
+def test_pending_store_failure_report_preserves_io_ownership(monkeypatch, is_store):
+    completion = _TimedOutCompletion()
+    worker = _submit_transfer_with_completions(
+        monkeypatch, [completion], is_store=is_store
+    )
+    assert worker.get_pending_store_failures() == set()
+    with pytest.raises(TimeoutError, match="still owns its buffers"):
+        worker.wait({7})
+    assert worker.get_pending_store_failures() == ({7} if is_store else set())
+    assert worker.get_finished() == []
+    assert worker.closed_resources == []
+
+    completion.set_result(None)
+    assert worker.get_pending_store_failures() == set()
+    assert [(result.job_id, result.success) for result in worker.get_finished()] == [
+        (7, False)
+    ]
+    assert worker.get_finished() == []
+    worker.shutdown()
+
+
+def test_connector_reports_pending_store_failure_without_completing_it(monkeypatch):
+    completion = _TimedOutCompletion()
+    backend = _submit_transfer_with_completions(monkeypatch, [completion])
+
+    class CompletionSpec(BareExternalOffloadingSpec):
+        def get_worker(self, kv_caches):
+            return backend
+
+    connector = OffloadingConnectorWorker(
+        CompletionSpec(_offloading_config()),
+        VllmConfig(),
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+    )
+    connector.register_kv_caches({})
+    assert connector.build_connector_worker_meta() is None
+    with pytest.raises(TimeoutError, match="still owns its buffers"):
+        backend.wait({7})
+
+    metadata = connector.build_connector_worker_meta()
+    assert metadata is not None
+    assert metadata.pending_store_failures == {7}
+    assert metadata.completed_jobs == {}
+    assert metadata.failed_jobs == set()
+    assert connector.get_finished(set()) == (set(), set())
+    assert backend.closed_resources == []
+
+    completion.set_result(None)
+    assert connector.get_finished(set()) == (set(), set())
+    metadata = connector.build_connector_worker_meta()
+    assert metadata is not None
+    assert metadata.pending_store_failures == set()
+    assert metadata.completed_jobs == {7: 1}
+    assert metadata.failed_jobs == {7}
+    assert connector.build_connector_worker_meta() is None
+    connector.shutdown()

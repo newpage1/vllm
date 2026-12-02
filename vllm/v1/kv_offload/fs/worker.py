@@ -45,6 +45,7 @@ class _Transfer:
     num_bytes: int
     start_time: float
     failed: bool = False
+    is_store: bool = False
 
 
 class FSOffloadingWorker(OffloadingWorker):
@@ -59,6 +60,7 @@ class FSOffloadingWorker(OffloadingWorker):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
+        self._pending_store_failures: set[int] = set()
 
     @abstractmethod
     def submit_io(
@@ -100,6 +102,7 @@ class FSOffloadingWorker(OffloadingWorker):
             completions=completions,
             num_bytes=num_bytes,
             start_time=time.perf_counter(),
+            is_store=True,
         )
         return True
 
@@ -146,7 +149,15 @@ class FSOffloadingWorker(OffloadingWorker):
                 finished_ids.append(job_id)
         for job_id in finished_ids:
             del self._transfers[job_id]
+            self._pending_store_failures.discard(job_id)
         return results
+
+    def get_pending_store_failures(self) -> set[int]:
+        return {
+            job_id
+            for job_id in self._pending_store_failures
+            if not all(c.done() for c in self._transfers[job_id].completions)
+        }
 
     def wait(self, job_ids: set[int]) -> None:
         """Drain I/O, keeping settled failures for completion reporting."""
@@ -159,12 +170,15 @@ class FSOffloadingWorker(OffloadingWorker):
                     except Exception:
                         t.failed = True
                         if not c.done():
+                            if t.is_store:
+                                self._pending_store_failures.add(job_id)
                             raise
                         logger.exception("I/O failed for job %d while waiting", job_id)
 
     def shutdown(self) -> None:
         self.wait(set(self._transfers))
         self._transfers.clear()
+        self._pending_store_failures.clear()
         try:
             self.shutdown_dispatch()
         finally:

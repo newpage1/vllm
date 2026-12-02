@@ -48,6 +48,27 @@ def test_aggregate_keeps_a_failure_reported_by_any_worker():
     assert failed_then_ok.failed_jobs == {1}
 
 
+def test_pending_store_failure_does_not_count_as_completion():
+    pending = OffloadingWorkerMetadata(pending_store_failures={7})
+    completed = OffloadingWorkerMetadata(completed_jobs={7: 1}, failed_jobs={7})
+    for combined in (pending.aggregate(completed), completed.aggregate(pending)):
+        assert isinstance(combined, OffloadingWorkerMetadata)
+        assert combined.pending_store_failures == {7}
+        assert combined.completed_jobs == {7: 1}
+        assert combined.failed_jobs == {7}
+    duplicate = pending.aggregate(pending)
+    assert isinstance(duplicate, OffloadingWorkerMetadata)
+    assert duplicate.completed_jobs == {}
+
+
+def test_pending_store_failure_preserves_positional_metadata_arguments():
+    metadata = OffloadingWorkerMetadata({7: 1}, {7}, TransferStats(), {0})
+    assert metadata.completed_jobs == {7: 1}
+    assert metadata.failed_jobs == {7}
+    assert metadata.ready_ranks == {0}
+    assert metadata.pending_store_failures == set()
+
+
 def test_aggregate_transfer_stats():
     meta1 = OffloadingWorkerMetadata(
         transfer_stats=TransferStats(

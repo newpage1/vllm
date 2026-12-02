@@ -398,13 +398,17 @@ class OffloadingConnectorWorker:
         return failed_recving
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
-        """Return job completions, and readiness under async_init, since the
-        last call."""
+        """Return completions, pending store failures and readiness metadata."""
+        if self.worker is not None:
+            self._connector_worker_meta.pending_store_failures.update(
+                self.worker.get_pending_store_failures()
+            )
         if self._report_ready and self.worker is not None and self.worker.is_ready():
             self._connector_worker_meta.ready_ranks = {self.spec.config.parallel.rank}
             self._report_ready = False
         if (
             not self._connector_worker_meta.completed_jobs
+            and not self._connector_worker_meta.pending_store_failures
             and not self._connector_worker_meta.ready_ranks
         ):
             return None

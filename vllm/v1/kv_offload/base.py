@@ -794,6 +794,14 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def get_finished(self) -> list[TransferResult]: ...
 
+    def get_pending_store_failures(self) -> set[int]:
+        """Report failed stores whose I/O still owns its buffers, without waiting.
+
+        These reports are not completions and never permit buffer reuse.
+        They do not establish that the failure is recoverable.
+        """
+        return set()
+
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None:
         """Block until the given jobs finish.

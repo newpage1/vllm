@@ -101,7 +101,7 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
 
 @dataclass
 class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
-    """Worker -> Scheduler metadata for completed transfer jobs.
+    """Worker -> Scheduler metadata for completion and unresolved store failures.
 
     Each worker reports {job_id: 1} for newly completed transfer jobs
     (load or store). aggregate() sums counts across workers within a step.
@@ -114,6 +114,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     transfer_stats: TransferStats = field(default_factory=TransferStats)
     # Ranks of workers that became ready, under async_init. Each reports once.
     ready_ranks: set[int] = field(default_factory=set)
+    pending_store_failures: set[int] = field(default_factory=set)
 
     def mark_completed(self, job_id: int, success: bool = True) -> None:
         """Record a transfer job completion from this worker."""
@@ -133,6 +134,9 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
         return OffloadingWorkerMetadata(
             completed_jobs=merged,
             failed_jobs=self.failed_jobs | other.failed_jobs,
+            pending_store_failures=(
+                self.pending_store_failures | other.pending_store_failures
+            ),
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
             ready_ranks=self.ready_ranks | other.ready_ranks,
         )
